@@ -88,6 +88,11 @@ WORKSHOP_APP = "440900"
 WORKSHOP_DIR = os.path.join(SERVER_DIR, "steamapps", "workshop", "content", WORKSHOP_APP)
 # SteamCMD's record of the Workshop items it installed (timeupdated per item).
 WORKSHOP_ACF = os.path.join(SERVER_DIR, "steamapps", "workshop", f"appworkshop_{WORKSHOP_APP}.acf")
+# Workshop downloads: a deadline per SteamCMD run, the runs one item that stops SteamCMD gets, and a
+# deadline for the whole sync (no new run is started past it).
+WORKSHOP_RUN_TIMEOUT = int(os.environ.get("FLUX_WORKSHOP_RUN_TIMEOUT", "1800"))
+WORKSHOP_ATTEMPTS = max(1, int(os.environ.get("FLUX_WORKSHOP_ATTEMPTS", "3")))
+WORKSHOP_DEADLINE = int(os.environ.get("FLUX_WORKSHOP_DEADLINE", "3600"))
 WORKSHOP_API = os.environ.get("FLUX_WORKSHOP_API",
                               "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")
 # What churns or can be made again, LOCAL to the node (never synced): the game's logs, and the
@@ -538,21 +543,94 @@ def modlist_lines(ids):
     return lines
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+DOWNLOADED_RE = re.compile(r"Success\. Downloaded item (\d+)")
+
+
+def steamcmd_messages(text):
+    """SteamCMD's output as messages: it writes several on one line, each after a colour code, so a
+    line is split there and the codes dropped."""
+    out = []
+    for line in text.splitlines():
+        for part in ANSI_RE.split(line):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
+def workshop_run(ids):
+    """One SteamCMD run downloading `ids` in order. Returns (the ids it reported downloaded, its
+    error messages, whether SteamCMD could run at all)."""
+    args = ["steamcmd", "+force_install_dir", SERVER_DIR, "+login", "anonymous"]
+    for mod_id in ids:
+        args += ["+workshop_download_item", WORKSHOP_APP, mod_id]
+    args.append("+quit")
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, errors="replace",
+                                timeout=WORKSHOP_RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return set(), [f"no answer within {WORKSHOP_RUN_TIMEOUT} s"], True
+    except OSError as e:
+        return set(), [str(e)], False
+    messages = steamcmd_messages((result.stdout or "") + "\n" + (result.stderr or ""))
+    done = {m.group(1) for m in map(DOWNLOADED_RE.search, messages) if m}
+    # Only what is about the download: SteamCMD also says "Failed to init SDL priority manager" on
+    # every run.
+    errors = [m[:300] for m in messages if "ERROR" in m or ("failed" in m.lower() and "item" in m.lower())]
+    if result.returncode == 0 and not errors:
+        # A clean run: every item is there, whatever SteamCMD chose to print about each.
+        done = set(ids)
+    return done & set(ids), errors, True
+
+
+def workshop_sync(ids, run=workshop_run, clock=time.monotonic):
+    """Downloads `ids` from the Workshop. SteamCMD does them in order in one run and gives up on
+    the rest of the run at the first item that fails (a 2.6 GB map mod times out), so: the items it
+    did not reach go first in the next run, and the one it stopped at goes to the back of the queue,
+    WORKSHOP_ATTEMPTS runs at most. Stops after WORKSHOP_ATTEMPTS runs in a row that brought nothing
+    (Steam unreachable), and starts no run past WORKSHOP_DEADLINE. Returns the ids given up on."""
+    pending = list(ids)
+    tries = {}
+    given_up = []
+    idle = 0
+    start = clock()
+    first = True
+    while pending:
+        if not first and clock() - start > WORKSHOP_DEADLINE:
+            print(f"# WARN the Workshop download ran past {WORKSHOP_DEADLINE} s; not tried again: {', '.join(pending)}")
+            return given_up + pending
+        done, errors, ran = run(pending)
+        for message in errors:
+            print(f"# WARN steamcmd: {message}")
+        if not ran:
+            print("# WARN SteamCMD could not run; starting with what is there")
+            return given_up + pending
+        first = False
+        pending = [i for i in pending if i not in done]
+        if not pending:
+            break
+        idle = 0 if done else idle + 1
+        if idle >= WORKSHOP_ATTEMPTS:
+            print(f"# WARN {idle} Workshop runs in a row brought nothing; not tried again: {', '.join(pending)}")
+            return given_up + pending
+        stuck = pending.pop(0)
+        tries[stuck] = tries.get(stuck, 0) + 1
+        if tries[stuck] >= WORKSHOP_ATTEMPTS:
+            given_up.append(stuck)
+            print(f"# WARN mod {stuck}: not downloaded after {tries[stuck]} attempts")
+        else:
+            pending.append(stuck)
+            rest = f", the {len(pending) - 1} after it first" if len(pending) > 1 else ""
+            print(f"# mod {stuck}: download did not finish, trying it again{rest} (attempt {tries[stuck] + 1} of {WORKSHOP_ATTEMPTS})")
+    return given_up
+
+
 def cmd_mods_sync():
     ids, _ = mods_state()
     os.makedirs(MODS_DIR, exist_ok=True)
     if ids:
-        args = ["steamcmd", "+force_install_dir", SERVER_DIR, "+login", "anonymous"]
-        for mod_id in ids:
-            args += ["+workshop_download_item", WORKSHOP_APP, mod_id]
-        args.append("+quit")
-        try:
-            result = subprocess.run(args, capture_output=True, text=True, timeout=1800)
-            for line in result.stdout.splitlines():
-                if "ERROR" in line or "failed" in line.lower():
-                    print(f"# WARN steamcmd: {line.strip()[:200]}")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            print(f"# WARN the Workshop download did not finish ({e}); starting with what is there")
+        workshop_sync(ids)
     # The mods folder: a link per mod to its Workshop download, and nothing else of ours.
     for entry in os.listdir(MODS_DIR):
         path = os.path.join(MODS_DIR, entry)
