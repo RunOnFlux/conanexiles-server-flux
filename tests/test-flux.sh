@@ -438,6 +438,19 @@ check "a run past its deadline: what it finished counts, the item it was on is t
 check "and is named in the log" "2" "$(grep -c 'no end of the SteamCMD run within 5 s while downloading item 811112' "${tmp}/ws/out")"
 check "the deadline kills SteamCMD's own children too" "1" "$(status kill -0 "$(cat "${tmp}/ws/hang.pid")")"
 check "an empty FLUX_WORKSHOP_* is unset, not a crash" "0" "$(status cx FLUX_WORKSHOP_ATTEMPTS= FLUX_WORKSHOP_RUN_TIMEOUT= FLUX_WORKSHOP_DEADLINE=x mods)"
+mkdir -p "${server}/steamapps/workshop/downloads/440900/811112/sub"; head -c 200000 /dev/urandom >"${server}/steamapps/workshop/downloads/440900/811112/sub/chunk"
+check "partial_size reads SteamCMD's unfinished download" "True 0" "$(PYTHONPATH=scripts FLUX_SERVER_DIR="${server}" python3 -c 'import fluxconan as c; print(c.partial_size("811112") >= 200000, c.partial_size("811113"))')"
+rm -rf "${server}/steamapps/workshop/downloads"
+check "no item named: the one whose partial grew gets the credit, not the first" "2|[]" "$(PYTHONPATH=scripts python3 -c '
+import fluxconan as c
+runs = []
+def run(ids):
+    runs.append(ids)
+    if len(runs) == 1:
+        return {"811111"}, ["ERROR! no end of the SteamCMD run within 1800 s"], True
+    return set(ids), [], True
+left = c.workshop_sync(["811111", "811110", "811112"], run=run, partial=lambda i: 100 * len(runs) if i == "811112" else 0)
+print(f"{len(runs)}|{left}")' | grep -v '^#')"
 check "a timed-out item whose partial download grows uses no attempt; the deadline bounds it" "6|['811112']" "$(PYTHONPATH=scripts FLUX_WORKSHOP_ATTEMPTS=2 FLUX_WORKSHOP_DEADLINE=100 python3 -c '
 import fluxconan as c
 t = iter([0, 10, 20, 30, 40, 50, 200])

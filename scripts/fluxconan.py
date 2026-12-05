@@ -599,7 +599,12 @@ def workshop_run(ids):
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             pass
-        raw, _ = proc.communicate()
+        try:
+            raw, _ = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            # Something outside the group still holds the pipe: go on with what was read.
+            raw = b""
+            proc.stdout.close()
     messages = steamcmd_messages((raw or b"").decode("utf-8", "replace"))
     done = {m.group(1) for m in map(DOWNLOADED_RE.search, messages) if m}
     # Only what is about the download: SteamCMD also says "Failed to init SDL priority manager" on
@@ -667,13 +672,16 @@ def workshop_sync(ids, run=workshop_run, clock=time.monotonic, partial=partial_s
             for i in re.findall(r"item (\d+)", e):
                 if i in pending and i not in named:
                     named.append(i)
-        # A run that delivered nothing and names no item is Steam itself failing; only those count
-        # towards giving up on the whole sync (an item that fails has its own count).
-        idle = 0 if done or named else idle + 1
+        # No item named (the output did not say which one it was on): the one whose partial download
+        # grew is the one it was on.
+        grown = [] if named else [i for i in pending if partial(i) > sizes.get(i, 0)]
+        # A run that delivered nothing, named no item and grew none is Steam itself failing; only
+        # those count towards giving up on the whole sync (an item that fails has its own count).
+        idle = 0 if done or named or grown else idle + 1
         if idle >= WORKSHOP_ATTEMPTS:
             print(f"# WARN {idle} Workshop runs in a row brought nothing; not tried again: {', '.join(pending)}")
             return given_up + pending
-        for stuck in named or pending[:1]:
+        for stuck in named or grown or pending[:1]:
             pending.remove(stuck)
             size = partial(stuck)
             grew = size > sizes.get(stuck, 0)

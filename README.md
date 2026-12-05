@@ -63,7 +63,7 @@ Supervisor knobs: `FLUX_STOP_SETTLE_SECONDS` (3), `FLUX_CHECKPOINT_MINUTES` (5),
 `FLUX_RESTART_WINDOW` 3600 s), `FLUX_MOD_CHECK_MINUTES` (30), `FLUX_WORLD_SYNC_GRACE_SECONDS` (300),
 `FLUX_STEAMCMD_TIMEOUT` (1800, a first install) / `FLUX_STEAMCMD_UPDATE_TIMEOUT` (600) /
 `FLUX_STEAMCMD_QUERY_TIMEOUT` (180, the update check), `FLUX_WORKSHOP_RUN_TIMEOUT` (1800, one Workshop
-run) / `FLUX_WORKSHOP_ATTEMPTS` (3 runs per item that made no progress) / `FLUX_WORKSHOP_DEADLINE` (3600 s, no new run past it), `SKIP_UPDATE`.
+run) / `FLUX_WORKSHOP_ATTEMPTS` (3 runs per item that made no progress) / `FLUX_WORKSHOP_DEADLINE` (3600 s, no new run past it, so the sync lasts at most that plus one run), `SKIP_UPDATE`.
 
 ## The stop
 
