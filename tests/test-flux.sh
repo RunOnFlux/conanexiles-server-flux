@@ -370,6 +370,127 @@ kill "${api_pid}" 2>/dev/null
 check "Steam unreachable: no restart, a warning" "1 1" "$(cx FLUX_WORKSHOP_API=http://127.0.0.1:9/ mods-update-check >"${tmp}/mu"; echo "$? $(grep -c 'could not ask Steam' "${tmp}/mu")")"
 check "no mods: nothing to ask" "1" "$(cx set-mods '[]' >/dev/null; status cx FLUX_WORKSHOP_API="${api}" mods-update-check)"
 
+# Workshop downloads. SteamCMD gives up on the rest of a run at the first item that fails (seen
+# live: a 2.6 GB map mod timed out and the 24 mods after it never came). A stand-in SteamCMD: an
+# id listed in ws-fail times out that many times, "always" for ever; ws-dead = Steam unreachable.
+mkdir -p "${tmp}/wsbin"
+cat >"${tmp}/wsbin/steamcmd" <<'STUB'
+#!/bin/bash
+dir="" ids=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    +force_install_dir) dir="$2"; shift ;;
+    +workshop_download_item) ids+=("$3"); shift 2 ;;
+  esac
+  shift
+done
+echo "${ids[*]}" >>"${WS_STATE}/runs"
+printf 'Failed to init SDL priority manager: SDL not found\n'
+if [ -e "${WS_STATE}/dead" ]; then printf '\033[0mERROR! Failed to connect to Steam\n'; exit 5; fi
+for id in "${ids[@]}"; do
+  if grep -qx "${id} gone" "${WS_STATE}/fail" 2>/dev/null; then
+    printf '\033[0mDownloading item %s ...\033[0mERROR! Download item %s failed (File Not Found).\n' "${id}" "${id}"
+    continue
+  fi
+  if grep -qx "${id} hang" "${WS_STATE}/fail" 2>/dev/null; then
+    printf '\033[0mDownloading item %s ...\n' "${id}"
+    sleep 60 & echo $! >"${WS_STATE}/hang.pid"; wait
+    exit 0
+  fi
+  left="$(sed -n "s/^${id} //p" "${WS_STATE}/fail" 2>/dev/null)"
+  if [ -n "${left}" ] && [ "${left}" != 0 ]; then
+    [ "${left}" = always ] || sed -i "s/^${id} .*/${id} $((left - 1))/" "${WS_STATE}/fail"
+    printf '\033[0mDownloading item %s ...\033[0mERROR! Timeout downloading item %s\n' "${id}" "${id}"
+    exit 0
+  fi
+  mkdir -p "${dir}/steamapps/workshop/content/440900/${id}"
+  echo pak >"${dir}/steamapps/workshop/content/440900/${id}/Mod${id}.pak"
+  [ -e "${WS_STATE}/quiet" ] || printf '\033[0mDownloading item %s ...\033[0mSuccess. Downloaded item %s to "%s" (4 bytes) ' "${id}" "${id}" "${dir}"
+done
+echo
+STUB
+chmod +x "${tmp}/wsbin/steamcmd"
+ws() { # setup: fail lines; then mods-sync over the mods given
+  rm -rf "${tmp}/ws" "${server}/steamapps/workshop/content"
+  mkdir -p "${tmp}/ws"
+  printf '%s\n' "$1" >"${tmp}/ws/fail"
+  shift
+  cx set-mods "$1" >/dev/null
+  cx PATH="${tmp}/wsbin:${PATH}" WS_STATE="${tmp}/ws" mods-sync >"${tmp}/ws/out"
+}
+ws "811112 1" '["811111", "811112", "811113", "811114"]'
+check "a timed-out item no longer holds back the ones after it" "4 of 4" "$(grep -o 'mods: [0-9]* of [0-9]*' "${tmp}/ws/out" | cut -d' ' -f2-)"
+check "the rest go first, the stuck item last" "811111 811112 811113 811114|811113 811114 811112" "$(paste -sd'|' "${tmp}/ws/runs")"
+check "the retry is logged" "1" "$(grep -c 'mod 811112: download did not finish, trying it again at the back of the queue (attempt 2 of 3)' "${tmp}/ws/out")"
+check "the timeout is logged whole" "1" "$(grep -c '^# WARN steamcmd: ERROR! Timeout downloading item 811112$' "${tmp}/ws/out")"
+check "the SDL noise is not a download error" "0" "$(grep -c 'SDL' "${tmp}/ws/out")"
+ws "811112 always" '["811111", "811112", "811113"]'
+check "an item that never downloads is given up after 3 runs, the others load" "2 of 3|811111 811112 811113|811113 811112|811112" "$(grep -o 'mods: [0-9]* of [0-9]*' "${tmp}/ws/out" | cut -d' ' -f2-)|$(paste -sd'|' "${tmp}/ws/runs")"
+check "and named" "1" "$(grep -c 'mod 811112: not downloaded after 3 attempts' "${tmp}/ws/out")"
+ws "$(printf '811111 2\n811112 2')" '["811111", "811112"]'
+check "two items that each time out twice both get their 3 runs" "2 of 2|5" "$(grep -o 'mods: [0-9]* of [0-9]*' "${tmp}/ws/out" | cut -d' ' -f2-)|$(wc -l <"${tmp}/ws/runs")"
+ws "$(printf '811112 gone\n811114 gone')" '["811111", "811112", "811113", "811114"]'
+check "an item Steam does not have is given up at once, and does not hold back the rest" "2 of 4|1|2" "$(grep -o 'mods: [0-9]* of [0-9]*' "${tmp}/ws/out" | cut -d' ' -f2-)|$(wc -l <"${tmp}/ws/runs")|$(grep -c 'no such Workshop item' "${tmp}/ws/out")"
+rm -rf "${tmp}/ws" "${server}/steamapps/workshop/content"; mkdir -p "${tmp}/ws"; printf '811112 hang\n' >"${tmp}/ws/fail"
+cx set-mods '["811111", "811112", "811113"]' >/dev/null
+cx PATH="${tmp}/wsbin:${PATH}" WS_STATE="${tmp}/ws" FLUX_WORKSHOP_RUN_TIMEOUT=5 FLUX_WORKSHOP_ATTEMPTS=2 mods-sync >"${tmp}/ws/out"
+check "a run past its deadline: what it finished counts, the item it was on is the one retried" "2 of 3|811111 811112 811113|811113 811112" "$(grep -o 'mods: [0-9]* of [0-9]*' "${tmp}/ws/out" | cut -d' ' -f2-)|$(paste -sd'|' "${tmp}/ws/runs")"
+check "and is named in the log" "2" "$(grep -c 'no end of the SteamCMD run within 5 s while downloading item 811112' "${tmp}/ws/out")"
+check "the deadline kills SteamCMD's own children too" "1" "$(status kill -0 "$(cat "${tmp}/ws/hang.pid")")"
+check "an empty FLUX_WORKSHOP_* is unset, not a crash" "0" "$(status cx FLUX_WORKSHOP_ATTEMPTS= FLUX_WORKSHOP_RUN_TIMEOUT= FLUX_WORKSHOP_DEADLINE=x mods)"
+mkdir -p "${server}/steamapps/workshop/downloads/440900/811112/sub"; head -c 200000 /dev/urandom >"${server}/steamapps/workshop/downloads/440900/811112/sub/chunk"
+check "partial_size reads SteamCMD's unfinished download" "True 0" "$(PYTHONPATH=scripts FLUX_SERVER_DIR="${server}" python3 -c 'import fluxconan as c; print(c.partial_size("811112") >= 200000, c.partial_size("811113"))')"
+rm -rf "${server}/steamapps/workshop/downloads"
+check "no item named: the one whose partial grew gets the credit, not the first" "2|[]" "$(PYTHONPATH=scripts python3 -c '
+import fluxconan as c
+runs = []
+def run(ids):
+    runs.append(ids)
+    if len(runs) == 1:
+        return {"811111"}, ["ERROR! no end of the SteamCMD run within 1800 s"], True
+    return set(ids), [], True
+left = c.workshop_sync(["811111", "811110", "811112"], run=run, partial=lambda i: 100 * len(runs) if i == "811112" else 0)
+print(f"{len(runs)}|{left}")' | grep -v '^#')"
+check "a timed-out item whose partial download grows uses no attempt; the deadline bounds it" "6|['811112']" "$(PYTHONPATH=scripts FLUX_WORKSHOP_ATTEMPTS=2 FLUX_WORKSHOP_DEADLINE=100 python3 -c '
+import fluxconan as c
+t = iter([0, 10, 20, 30, 40, 50, 200])
+runs, size = [], [0]
+def run(ids):
+    runs.append(ids); size[0] += 700
+    return {"811111"} & set(ids), ["ERROR! Timeout downloading item 811112"], True
+def partial(i):
+    return size[0] if i == "811112" else 0
+left = c.workshop_sync(["811111", "811112"], run=run, clock=lambda: next(t), partial=partial)
+print(f"{len(runs)}|{left}")' | grep -v '^#')"
+check "and is done when it arrives" "2|[]" "$(PYTHONPATH=scripts python3 -c '
+import fluxconan as c
+runs = []
+def run(ids):
+    runs.append(ids)
+    if len(runs) == 1:
+        return {"811111"}, ["ERROR! Timeout downloading item 811112"], True
+    return set(ids), [], True
+left = c.workshop_sync(["811111", "811112"], run=run, partial=lambda i: len(runs) * 100)
+print(f"{len(runs)}|{left}")' | grep -v '^#')"
+ws "" '["811111", "811112"]'; touch "${tmp}/ws/dead"; : >"${tmp}/ws/runs"; cx PATH="${tmp}/wsbin:${PATH}" WS_STATE="${tmp}/ws" mods-sync >"${tmp}/ws/out"
+check "Steam unreachable: 3 runs, then the start goes on" "3 1" "$(wc -l <"${tmp}/ws/runs") $(grep -c 'runs in a row brought nothing' "${tmp}/ws/out")"
+ws "" '["811111", "811112"]'
+check "a clean run is one run" "1" "$(wc -l <"${tmp}/ws/runs")"
+rm -rf "${tmp}/ws" "${server}/steamapps/workshop/content"; mkdir -p "${tmp}/ws"; touch "${tmp}/ws/quiet"
+cx PATH="${tmp}/wsbin:${PATH}" WS_STATE="${tmp}/ws" mods-sync >/dev/null
+check "a clean run that names no item still counts them all" "1" "$(wc -l <"${tmp}/ws/runs")"
+check "no run starts past the deadline" "2|['811112']" "$(PYTHONPATH=scripts FLUX_WORKSHOP_DEADLINE=10 python3 -c '
+import fluxconan as c
+t = iter([0, 5, 20, 30])
+calls = []
+def run(ids):
+    calls.append(ids)
+    return {"811111"} & set(ids), ["ERROR! Timeout downloading item 811112"], True
+left = c.workshop_sync(["811111", "811112"], run=run, clock=lambda: next(t))
+print(f"{len(calls)}|{left}")' | grep -v '^#')"
+check "messages split at colour codes" "['Downloading item 1 ...', 'ERROR! Timeout downloading item 1']" "$(PYTHONPATH=scripts python3 -c '
+import fluxconan as c; print(c.steamcmd_messages("\x1b[0mDownloading item 1 ...\x1b[0mERROR! Timeout downloading item 1\n"))')"
+
 # Bans: an offline player (or no server) is queued; apply writes the queue into blacklist.txt,
 # which the server reads only at start.
 check "a ban needs a SteamID64" "2" "$(status cx ban 12345)"

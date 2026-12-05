@@ -119,7 +119,7 @@ flux-conan set-mods '["111111", "999999"]' >/dev/null
 flux-conan restart >/dev/null
 check "a refused mod puts the supervisor in needs-mod-fix" "0" "$(status wait_for "[ \"\$(flux-conan status | jget state)\" = needs-mod-fix ]" 40)"
 check "the status names the mod" "999999" "$(flux-conan status | jget failedMods.0.id)"
-check "the message names the mod" "yes" "$(flux-conan status | jget message | grep -q 999999 && echo yes)"
+check "the message names the mod" "yes" "$(grep -q 999999 <<<"$(flux-conan status | jget message)" && echo yes)"
 starts="$(grep -c 'starting the server (generation' /tmp/sup.log)"
 sleep 5
 check "it does not restart in a loop" "${starts}" "$(grep -c 'starting the server (generation' /tmp/sup.log)"
