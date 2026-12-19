@@ -41,6 +41,12 @@ A change to what the image does bumps `VERSION` and gets a line under "Versions"
 
 - **The stop** (README "The stop"): RCON checkpoint, SIGINT, 3 s, SIGKILL, offline checkpoint. The
   game's own shutdown is 1-4 min and writes nothing; Flux allows 10 s. Do not wait for it.
+- **Steam refuses an anonymous login the manifest of any build but the public one**, and SteamCMD needs the installed
+  build's manifest to update from it. So SteamCMD's `depotcache` is a link to `$FLUX_SERVER_DIR/flux-steam/depotcache`
+  (`flux_link_depotcache`, done first in `update_server`, before every SteamCMD run including mods-sync's). An update that
+  still ends `state is 0x6` is retried once as a new install over the files (the `appmanifest` kept as `.pre-fresh`, put
+  back if it does not finish), as in abioticfactor-server-flux. `validate` does not help: it starts from the same
+  manifest. `update_server` returns 2 on a stop, which `start_generation` passes on (exit 0, not 42).
 - **Not as root.** Unreal refuses it; volumes are chowned every start.
 - **RCON needs `RconPassword`/`RconPort` in Game.ini** ("Rcon disabled" if only in ServerSettings.ini).
   `sql <query>` runs arbitrary SQL on the world (writes too); there is no save command and no player

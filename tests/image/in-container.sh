@@ -41,6 +41,7 @@ done
 # --- The supervisor, around a stand-in Steam and a stand-in server -------------------------------
 cat >/usr/local/bin/steamcmd <<'STUB'
 #!/bin/bash
+args="$*"
 dir="" ws=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -50,11 +51,27 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "${dir}" ] || exit 0
-mkdir -p "${dir}/ConanSandbox/Binaries/Linux" "${dir}/linux64" "${dir}/steamapps"
-printf '"AppState"\n{\n\t"appid"\t\t"443030"\n\t"buildid"\t\t"25792439"\n}\n' >"${dir}/steamapps/appmanifest_443030.acf"
-: >"${dir}/linux64/steamclient.so"
-cp /t/image/fake-server.py "${dir}/ConanSandbox/Binaries/Linux/ConanSandboxServer-Linux-Shipping"
-chmod 755 "${dir}/ConanSandbox/Binaries/Linux/ConanSandboxServer-Linux-Shipping"
+echo "${args}" >>/tmp/steamcmd-calls
+if [[ "${args}" == *+app_update* ]]; then
+  # Like SteamCMD: an installed build is updated from its manifest in the depot cache; without it
+  # the manifest is asked of Steam, which refuses any build but the public one (/tmp/standin-build).
+  acf="${dir}/steamapps/appmanifest_443030.acf"
+  steam="${HOME}/.local/share/Steam"
+  public="$(cat /tmp/standin-build 2>/dev/null || echo 100)"
+  installed="$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}" 2>/dev/null)"
+  if [ -n "${installed}" ] && [ "${installed}" != "${public}" ] && [ ! -f "${steam}/depotcache/443031_${installed}.manifest" ]; then
+    mkdir -p "${steam}/logs"
+    echo "[now] CDepotDownloadMgr::BYldRequestDepotManifest(App: 443030, Depot: 443031, Manifest: ${installed}, branch: ): Failed to get manifest request code, 'Access Denied'" >>"${steam}/logs/content_log.txt"
+    echo "Error! App '443030' state is 0x6 after update job."
+    exit 8
+  fi
+  mkdir -p "${dir}/ConanSandbox/Binaries/Linux" "${dir}/linux64" "${dir}/steamapps" "${steam}/depotcache"
+  printf '"AppState"\n{\n\t"appid"\t\t"443030"\n\t"buildid"\t\t"%s"\n}\n' "${public}" >"${acf}"
+  : >"${steam}/depotcache/443031_${public}.manifest"
+  : >"${dir}/linux64/steamclient.so"
+  cp /t/image/fake-server.py "${dir}/ConanSandbox/Binaries/Linux/ConanSandboxServer-Linux-Shipping"
+  chmod 755 "${dir}/ConanSandbox/Binaries/Linux/ConanSandboxServer-Linux-Shipping"
+fi
 for id in "${ws[@]}"; do
   mkdir -p "${dir}/steamapps/workshop/content/440900/${id}"
   echo pak >"${dir}/steamapps/workshop/content/440900/${id}/Mod${id}.pak"
@@ -163,6 +180,59 @@ check "and says so" "0" "$(status grep -q 'restored the newest backup' /tmp/sup2
 check "the status says which" "missing" "$(flux-conan status | jget worldRestored.reason)"
 kill -TERM "${sup}"
 wait "${sup}"
+
+# --- Steam updates: the depot cache lives on the install volume ----------------------------------
+# One container start: until the server runs, then a stop. $1 = the log.
+start_once() {
+  /opt/flux/flux-entrypoint.sh >"$1" 2>&1 &
+  local pid=$!
+  wait_for 'grep -q "the server is up" '"$1" 80
+  kill -TERM "${pid}"
+  wait_for '! kill -0 '"${pid}"' 2>/dev/null' 20
+}
+srv=/tmp/srv
+acf="${srv}/steamapps/appmanifest_443030.acf"
+build() { awk -F'"' '$2 == "buildid" { print $4 }' "${acf}"; }
+calls() { grep -c app_update /tmp/steamcmd-calls; }
+# The install above is on build 100 (the stand-in's default) with its manifest cached.
+check "SteamCMD's depot cache is on the install volume" "${srv}/flux-steam/depotcache" "$(readlink "${HOME}/.local/share/Steam/depotcache")"
+check "with the installed build's manifest" "0" "$(status test -f "${srv}/flux-steam/depotcache/443031_100.manifest")"
+# A new container (SteamCMD's own folder starts empty) and a new build on Steam.
+rm -rf "${HOME}/.local/share/Steam/depotcache"
+echo 200 >/tmp/standin-build
+: >/tmp/steamcmd-calls
+start_once /tmp/entry3.log
+check "a new container updates from the kept cache" "200" "$(build)"
+check "in one SteamCMD call" "1" "$(calls)"
+# An install whose cache is gone: Steam refuses its manifest, and the update goes on without it.
+rm -f "${srv}/flux-steam/depotcache"/*
+echo 300 >/tmp/standin-build
+: >/tmp/steamcmd-calls
+start_once /tmp/entry4.log
+check "an install without its cached manifest still updates" "300" "$(build)"
+check "on the second call" "2" "$(calls)"
+check "which does not validate" "0" "$(grep -c validate /tmp/steamcmd-calls)"
+check "the log names the refused build" "1" "$(grep -c 'Steam refused the manifest of build 200' /tmp/entry4.log)"
+check "and nothing is left aside" "1" "$(status test -e "${acf}.pre-fresh")"
+# Steam refuses and the install over the top then fails for another reason: the record is kept.
+rm -f "${srv}/flux-steam/depotcache"/*
+echo 400 >/tmp/standin-build
+mv /usr/local/bin/steamcmd /usr/local/bin/steamcmd.real
+cat >/usr/local/bin/steamcmd <<'STUB'
+#!/bin/bash
+for a in "$@"; do [ "${prev:-}" = "+force_install_dir" ] && dir="$a"; prev="$a"; done
+[ -n "${dir:-}" ] && [[ "$*" == *+app_update* ]] && [ ! -f "${dir}/steamapps/appmanifest_443030.acf" ] && { echo "Error! App '443030' state is 0x202 after update job."; exit 8; }
+exec /usr/local/bin/steamcmd.real "$@"
+STUB
+chmod +x /usr/local/bin/steamcmd
+start_once /tmp/entry5.log
+check "a failed update keeps the install's appmanifest" "300" "$(build)"
+check "and the server starts on it" "1" "$(grep -c 'starting the build already installed' /tmp/entry5.log)"
+# A container stopped in the middle of that install: the next start puts the old build's record back.
+mv "${acf}" "${acf}.pre-fresh"
+start_once /tmp/entry6.log
+check "a stop during the install over the top keeps the build's record" "300" "$(build)"
+mv -f /usr/local/bin/steamcmd.real /usr/local/bin/steamcmd
 
 # --- flux.log is local; the banner ----------------------------------------------------------------
 fl_srv="/tmp/srv"

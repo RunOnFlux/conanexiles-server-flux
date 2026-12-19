@@ -150,7 +150,14 @@ steamcmd_run() {
 # FLUX_STEAMCMD_UPDATE_TIMEOUT, 10 min, over an install): a node that cannot reach Steam's CDN
 # must not stay "updating" for ever.
 update_server() {
-  local attempt validate limit rc why
+  local attempt validate limit rc why seen refused fresh=0 acf="${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf"
+  # Before the first SteamCMD run of this container, SKIP_UPDATE included: mods-sync downloads
+  # Workshop items with SteamCMD too, and every run reads and writes the depotcache.
+  if ! flux_link_depotcache "${FLUX_STEAM_HOME}/depotcache" "${s}/flux-steam/depotcache"; then
+    flux_log "WARN could not keep SteamCMD's depotcache on the install volume"
+  fi
+  # A stop in the middle of a fresh install leaves the old build's record only as .pre-fresh.
+  [ ! -f "${acf}" ] && [ -f "${acf}.pre-fresh" ] && [ -x "${s}/ConanSandbox/Binaries/Linux/${FLUX_GAME_PROCESS}" ] && cp -f "${acf}.pre-fresh" "${acf}"
   if flux_truthy "${SKIP_UPDATE:-}" && [ -x "${s}/ConanSandbox/Binaries/Linux/${FLUX_GAME_PROCESS}" ]; then
     flux_log "SKIP_UPDATE is set: not updating the server files"
     return 0
@@ -161,27 +168,49 @@ update_server() {
   # install fails the first attempt, and every retry validates.
   validate=""
   for attempt in 1 2 3 4 5; do
+    [ "${terminating}" = "1" ] && break
     limit="${FLUX_STEAMCMD_TIMEOUT}"
     [ -x "${s}/ConanSandbox/Binaries/Linux/${FLUX_GAME_PROCESS}" ] && limit="${FLUX_STEAMCMD_UPDATE_TIMEOUT}"
+    seen="$(flux_file_size "${FLUX_STEAM_CONTENT_LOG}")"
     # app_info_update + a second app_update: SteamCMD answers "Missing configuration" to a first
     # app_update now and then.
     # shellcheck disable=SC2086  # validate is "" or "validate"
     steamcmd_run "${limit}" +@sSteamCmdForcePlatformType linux +force_install_dir "${s}" +login anonymous +app_info_update 1 \
       +app_update "${FLUX_STEAM_APP}" +app_update "${FLUX_STEAM_APP}" ${validate} +quit
     rc=$?
-    [ "${terminating}" = "1" ] && return 1
+    [ "${terminating}" = "1" ] && break
     if [ "${rc}" = "0" ]; then
-      flux_log "server build $(flux_installed_build "${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf")"
+      rm -f "${acf}.pre-fresh"
+      flux_log "server build $(flux_installed_build "${acf}")"
       return 0
     fi
-    validate="validate"
     why="$(grep -aE 'ERROR|Error|error' /tmp/steamcmd.log | tail -2 | tr '\n' ' ')"
     [ "${rc}" = "124" ] && why="no answer within ${limit} s (Steam unreachable from this node?) ${why}"
-    flux_log "WARN steamcmd failed (attempt ${attempt}/5): ${why}retrying in 5s with validate"
+    if grep -aqE "state is 0x6( |$)" /tmp/steamcmd.log && [ "${fresh}" = "0" ] && [ -f "${acf}" ]; then
+      # An update from build A to B needs A's depot manifests (the depotcache, kept on this volume
+      # above). When they are gone Steam does not hand an old manifest to an anonymous login, and
+      # neither a retry nor validate gets past it: only an install over the top without A's record
+      # does. Once per update.
+      refused=""
+      if tail -c +"$((seen + 1))" "${FLUX_STEAM_CONTENT_LOG}" 2>/dev/null | flux_manifest_denied "${FLUX_STEAM_APP}"; then
+        refused=" (Steam refused the manifest of build $(flux_installed_build "${acf}"))"
+      fi
+      fresh=1
+      validate=""
+      [ -f "${acf}.pre-fresh" ] || cp -f "${acf}" "${acf}.pre-fresh"
+      rm -rf "${acf}" "${s}/steamapps/downloading" "${s}/steamapps/temp"
+      flux_log "WARN the installed build cannot be updated${refused}; updating as a new install over its files"
+    else
+      validate="validate"
+      flux_log "WARN steamcmd failed (attempt ${attempt}/5): ${why}retrying in 5s with validate"
+    fi
     sleep 5 &
     wait $!
-    [ "${terminating}" = "1" ] && return 1
   done
+  # The install over the top did not finish: put the old build's record back, so the update
+  # watcher still knows which build is running.
+  [ "${fresh}" = "1" ] && [ -f "${acf}.pre-fresh" ] && cp -f "${acf}.pre-fresh" "${acf}"
+  [ "${terminating}" = "1" ] && return 2
   if [ -x "${s}/ConanSandbox/Binaries/Linux/${FLUX_GAME_PROCESS}" ]; then
     flux_log "WARN could not update from Steam; starting the build already installed"
     return 0
@@ -429,7 +458,8 @@ start_generation() {
   rm -f "${FLUX_RESTART_MARKER}" /tmp/flux-players
   world_note=""
 
-  update_server || return 1
+  update_server
+  case $? in 0) ;; 2) return 2 ;; *) return 1 ;; esac
   while IFS= read -r line; do flux_log "${line#\# }"; done < <(conan update-check 2>&1)
   [ "${terminating}" = "1" ] && return 2
   link_saved

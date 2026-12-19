@@ -8,6 +8,11 @@ under a supervisor that:
 - writes `Game.ini` (RCON, max players), `Engine.ini` (name, join password, map regions) and the
   owned keys of `ServerSettings.ini` (admin password) from the environment; every other
   `ServerSettings.ini` key is the hub panel's (or yours) and survives
+- keeps SteamCMD's depot cache on the install volume (`flux-steam/depotcache`): it holds the installed build's
+  manifest, which an update starts from and which Steam refuses an anonymous login once a newer build is public.
+  Linked before the first SteamCMD run, the Workshop downloads included. An update that still ends `state is 0x6`
+  is done once as a new install over the installed files (the `appmanifest` kept as `.pre-fresh`, put back if
+  that does not finish, a stop included). A stop during the Steam download is a stop (exit 0), not a crash (42)
 - downloads the Steam Workshop mods anonymously in load order and writes `modlist.txt`
 - **stops inside Docker's 10 s** (see "The stop"): RCON checkpoint, SIGINT, 3 s, SIGKILL, checkpoint
   of the dead database. The game's own shutdown takes 1-4 minutes and writes nothing

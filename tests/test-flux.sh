@@ -76,6 +76,24 @@ EOF
 check "installed build" "25792439" "$(flux_installed_build "${tmp}/manifest.acf")"
 check "public build from app_info" "25900000" "$(printf '%s\n' '"443030"' '{' '"depots"' '{' '"branches"' '{' '"public"' '{' '"buildid"		"25900000"' '}' '"conan-exiles-legacy"' '{' '"buildid"		"1"' '}' | flux_public_build)"
 
+# --- Steam: the depot cache and a refused manifest ---------------------------------------------
+denial="[2026-12-19 02:04:52] CDepotDownloadMgr::BYldRequestDepotManifest(App: 443030, Depot: 443031, Manifest: 992661325890226997, branch: ): Failed to get manifest request code, 'Access Denied'"
+check "a refused manifest of the app is seen" "0" "$(status flux_manifest_denied 443030 <<<"${denial}")"
+check "one of another app is not" "1" "$(status flux_manifest_denied 228980 <<<"${denial}")"
+check "a failure without the refusal is not" "1" "$(status flux_manifest_denied 443030 <<<"[x] AppID 443030 update canceled : Failed downloading 1 manifests (No connection)")"
+check "an empty log is not" "1" "$(status flux_manifest_denied 443030 </dev/null)"
+mkdir -p "${tmp}/steam/depotcache"
+echo m >"${tmp}/steam/depotcache/443031_1.manifest"
+check "the depot cache is linked to the install volume" "0" "$(status flux_link_depotcache "${tmp}/steam/depotcache" "${tmp}/srv/flux-depotcache")"
+check "as a link" "${tmp}/srv/flux-depotcache" "$(readlink "${tmp}/steam/depotcache")"
+check "keeping the manifests it held" "m" "$(cat "${tmp}/srv/flux-depotcache/443031_1.manifest")"
+check "linking again changes nothing" "0" "$(status flux_link_depotcache "${tmp}/steam/depotcache" "${tmp}/srv/flux-depotcache")"
+rm -rf "${tmp}/steam"
+check "a new container's missing cache is linked too" "0" "$(status flux_link_depotcache "${tmp}/steam/depotcache" "${tmp}/srv/flux-depotcache")"
+check "and finds the manifests on the volume" "m" "$(cat "${tmp}/steam/depotcache/443031_1.manifest")"
+check "the size of a missing file is 0" "0" "$(flux_file_size "${tmp}/none")"
+check "the size of a file" "2" "$(flux_file_size "${tmp}/srv/flux-depotcache/443031_1.manifest")"
+
 # --- fluxconan.py ------------------------------------------------------------------------------
 data="${tmp}/data"
 server="${tmp}/server"
